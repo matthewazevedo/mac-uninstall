@@ -71,4 +71,30 @@ final class ScanOrderingTests: XCTestCase {
         XCTAssertFalse(measurement.isPartial)
         XCTAssertGreaterThan(measurement.bytes, 0)
     }
+
+    func testSameConfidenceItemsSortAlphabeticallyAscending() {
+        let ordered = LeftoverScanner.ordered([
+            leftover("/Library/Caches/z-item", .certain),
+            leftover("/Library/Caches/a-item", .certain),
+            leftover("/Library/Caches/m-item", .certain),
+        ])
+        XCTAssertEqual(
+            ordered.map(\.url.lastPathComponent),
+            ["a-item", "m-item", "z-item"]
+        )
+    }
+
+    func testMeasurementIncludesHiddenDotFiles() throws {
+        let fm = FileManager.default
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appending(path: "MacUninstallHiddenSize-\(UUID().uuidString)")
+        let hiddenDir = directory.appending(path: ".cache")
+        try fm.createDirectory(at: hiddenDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: directory) }
+
+        try Data("secret-bytes".utf8).write(to: hiddenDir.appending(path: "blob.bin"))
+
+        let measurement = try XCTUnwrap(DiskSize.ofItem(at: directory))
+        XCTAssertGreaterThan(measurement.bytes, 0)
+    }
 }

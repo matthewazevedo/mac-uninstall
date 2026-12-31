@@ -62,8 +62,8 @@ public struct Remover: Sendable {
 
         public init(
             unloadLaunchItems: Bool = true,
-            quarantineRoot: URL = FileManager.default.homeDirectoryForCurrentUser
-                .appending(path: "Library/Application Support/MacUninstall/Quarantine")
+            quarantineRoot: URL = URL(fileURLWithPath: HelperValidation.privilegedQuarantineBase)
+                .appending(path: "\(getuid())")
         ) {
             self.unloadLaunchItems = unloadLaunchItems
             self.quarantineRoot = quarantineRoot
@@ -128,7 +128,8 @@ public struct Remover: Sendable {
         if !privilegedItems.isEmpty {
             let stamp = ISO8601DateFormatter().string(from: Date())
                 .replacingOccurrences(of: ":", with: "-")
-            let directory = options.quarantineRoot.appending(path: stamp)
+            let suffix = UUID().uuidString.prefix(8)
+            let directory = options.quarantineRoot.appending(path: "\(stamp)-\(suffix)")
             quarantineDirectory = directory
             outcomes.append(contentsOf: await quarantine(privilegedItems, into: directory))
         }
@@ -160,7 +161,7 @@ public struct Remover: Sendable {
                 ))
                 continue
             }
-            guard fm.fileExists(atPath: current.path) else {
+            guard HelperValidation.pathExists(current.path) else {
                 outcomes.append(RemovalOutcome(
                     url: original,
                     succeeded: false,
@@ -168,8 +169,8 @@ public struct Remover: Sendable {
                 ))
                 continue
             }
-            // Never overwrite: the app may have been reinstalled since.
-            guard !fm.fileExists(atPath: original.path) else {
+            // Never overwrite: the app may have been reinstalled since (including a dangling symlink).
+            guard !HelperValidation.pathExists(original.path) else {
                 outcomes.append(RemovalOutcome(
                     url: original,
                     succeeded: false,
@@ -317,7 +318,9 @@ public struct Remover: Sendable {
         guard !jobs.isEmpty else { return }
 
         for job in jobs {
-            let label = job.url.deletingPathExtension().lastPathComponent
+            let plistLabel = (AppScanner.readPlist(at: job.url)?["Label"] as? String)
+                .flatMap { $0.isEmpty ? nil : $0 }
+            let label = plistLabel ?? job.url.deletingPathExtension().lastPathComponent
             let isDaemon = job.url.path.contains("/LaunchDaemons/")
 
             if isDaemon {
@@ -331,8 +334,8 @@ public struct Remover: Sendable {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
                 process.arguments = ["bootout", "gui/\(getuid())/\(label)"]
-                process.standardOutput = Pipe()
-                process.standardError = Pipe()
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
                 try? process.run()
                 process.waitUntilExit()
             }

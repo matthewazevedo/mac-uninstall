@@ -37,11 +37,16 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         // Runs as root under launchd, installed from inside the app bundle by
-        // SMAppService. Links only MacUninstallCore, which is pure Foundation, so no
-        // UI framework is ever loaded into a privileged process.
+        // SMAppService. Logic lives in MacUninstallHelperCore so it can be tested
+        // directly; both targets stay on pure Foundation/Security with no UI.
+        .target(
+            name: "MacUninstallHelperCore",
+            dependencies: ["MacUninstallCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
         .executableTarget(
             name: "MacUninstallHelper",
-            dependencies: ["MacUninstallCore"],
+            dependencies: ["MacUninstallCore", "MacUninstallHelperCore"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
@@ -52,6 +57,11 @@ let package = Package(
         .testTarget(
             name: "MacUninstallAppCoreTests",
             dependencies: ["MacUninstallAppCore"],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "MacUninstallHelperCoreTests",
+            dependencies: ["MacUninstallHelperCore", "MacUninstallCore"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
     ]

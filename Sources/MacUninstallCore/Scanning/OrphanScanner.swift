@@ -38,15 +38,20 @@ public struct OrphanScanner: Sendable {
         /// Reads an installed app's team and app groups. Injectable so tests can
         /// describe apps that do not exist on disk.
         public var readSigning: @Sendable (URL) -> SigningInfo?
+        /// Lists directory paths contained in a `.bom` receipt when its plist's
+        /// `InstallPrefixPath` is a container root such as `Applications` or `/`.
+        public var readBOMDirectories: @Sendable (URL) -> [String]
 
         public init(
             measureSizes: Bool = true,
             safetyCheck: @escaping @Sendable (URL) -> Bool = { ProtectedPaths.isSafeToRemove($0) },
-            readSigning: @escaping @Sendable (URL) -> SigningInfo? = { SigningInfo.read(bundleURL: $0) }
+            readSigning: @escaping @Sendable (URL) -> SigningInfo? = { SigningInfo.read(bundleURL: $0) },
+            readBOMDirectories: @escaping @Sendable (URL) -> [String] = { OrphanScanner.defaultBOMDirectories(at: $0) }
         ) {
             self.measureSizes = measureSizes
             self.safetyCheck = safetyCheck
             self.readSigning = readSigning
+            self.readBOMDirectories = readBOMDirectories
         }
     }
 
@@ -94,11 +99,16 @@ public struct OrphanScanner: Sendable {
         ) else { return [] }
 
         let liveReceiptStems = location.category == .receipts
-            ? Self.liveReceiptStems(in: entries, live: live)
+            ? Self.liveReceiptStems(
+                in: entries,
+                live: live,
+                readBOMDirectories: options.readBOMDirectories
+            )
             : []
 
         var found: [Leftover] = []
         for entry in entries {
+            if Task.isCancelled { break }
             let isDirectory = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             let stem = Matcher.stem(of: entry.lastPathComponent, isDirectory: isDirectory)
 
@@ -127,36 +137,108 @@ public struct OrphanScanner: Sendable {
     /// `CFBundleIdentifier` — Tailscale's receipt is `com.tailscale.ipn.macsys` for an
     /// app whose bundle ID is `io.tailscale.ipn.macsys`. No bundle-ID heuristic
     /// bridges that gap, so this reads what the receipt itself says it installed
-    /// (`InstallPrefixPath`) instead of guessing from its name. Read once per
-    /// directory rather than per file, because a receipt's sibling `.bom` carries the
-    /// same stem but isn't itself a plist.
-    static func liveReceiptStems(in entries: [URL], live: LiveIdentifiers) -> Set<String> {
+    /// (`InstallPrefixPath`), and when that prefix is a container root like
+    /// `Applications` or `/`, checks the sibling `.bom` for any installed app bundle.
+    static func liveReceiptStems(
+        in entries: [URL],
+        live: LiveIdentifiers,
+        readBOMDirectories: (URL) -> [String] = { defaultBOMDirectories(at: $0) }
+    ) -> Set<String> {
         var stems: Set<String> = []
+        let bomsByStem = Dictionary(
+            entries
+                .filter { $0.pathExtension == "bom" }
+                .map { (Matcher.stem(of: $0.lastPathComponent, isDirectory: false), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let containerPrefixes: Set<String> = ["", "/", "Applications", "/Applications"]
+
         for entry in entries where entry.pathExtension == "plist" {
+            if Task.isCancelled { break }
+            let stem = Matcher.stem(of: entry.lastPathComponent, isDirectory: false)
+            guard !Matcher.isAppleOwned(name: stem),
+                  !live.claims(stem),
+                  !live.claims(Self.normalized(stem)) else {
+                continue
+            }
             guard let plist = AppScanner.readPlist(at: entry),
-                  let prefix = plist["InstallPrefixPath"] as? String,
-                  live.claimsPath("/" + prefix) else { continue }
-            stems.insert(Matcher.stem(of: entry.lastPathComponent, isDirectory: false))
+                  let prefix = plist["InstallPrefixPath"] as? String else {
+                continue
+            }
+
+            let normalizedPrefix = "/" + prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if live.claimsPath(normalizedPrefix) {
+                stems.insert(stem)
+                continue
+            }
+
+            guard containerPrefixes.contains(prefix),
+                  let bomURL = bomsByStem[stem] else {
+                continue
+            }
+
+            let prefixBase = normalizedPrefix == "/" ? "" : normalizedPrefix
+            for rawDir in readBOMDirectories(bomURL) {
+                let relative = rawDir.hasPrefix("./") ? String(rawDir.dropFirst(2)) : rawDir
+                guard relative.hasSuffix(".app") else { continue }
+                let candidate = prefixBase + "/" + relative.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if live.claimsPath(candidate) {
+                    stems.insert(stem)
+                    break
+                }
+            }
         }
         return stems
     }
 
-    static func grouped(_ leftovers: [Leftover]) -> [OrphanGroup] {
-        var groups: [String: [Leftover]] = [:]
-        for leftover in leftovers {
-            let stem = Matcher.stem(of: leftover.url.lastPathComponent, isDirectory: false)
-            groups[groupIdentifier(for: stem), default: []].append(leftover)
+    public static func defaultBOMDirectories(at bomURL: URL) -> [String] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/lsbom")
+        process.arguments = ["-d", "-s", bomURL.path]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            return []
         }
 
-        return groups
-            .map { OrphanGroup(identifier: $0.key, leftovers: $0.value) }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let text = String(data: data, encoding: .utf8) else {
+            return []
+        }
+        return text.split(whereSeparator: \.isNewline).map(String.init)
+    }
+
+    static func grouped(_ leftovers: [Leftover]) -> [OrphanGroup] {
+        // Fold case for the dictionary key so `com.Acme.App` and `com.acme.app`
+        // land in one group while preserving the first-seen display spelling.
+        var groups: [String: (identifier: String, leftovers: [Leftover])] = [:]
+        for leftover in leftovers {
+            let stem = Matcher.stem(of: leftover.url.lastPathComponent, isDirectory: false)
+            let identifier = groupIdentifier(for: stem)
+            let key = identifier.lowercased()
+            if var existing = groups[key] {
+                existing.leftovers.append(leftover)
+                groups[key] = existing
+            } else {
+                groups[key] = (identifier, [leftover])
+            }
+        }
+
+        return groups.values
+            .map { OrphanGroup(identifier: $0.identifier, leftovers: $0.leftovers) }
             // Biggest first: the reason to run this is to reclaim space, and an
             // identifier is not something anyone wants to read alphabetically.
             .sorted {
                 if $0.totalSizeBytes != $1.totalSizeBytes {
                     return $0.totalSizeBytes > $1.totalSizeBytes
                 }
-                return $0.identifier < $1.identifier
+                return $0.identifier.lowercased() < $1.identifier.lowercased()
             }
     }
 

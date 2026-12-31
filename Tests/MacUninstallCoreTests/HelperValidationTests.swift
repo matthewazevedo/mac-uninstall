@@ -8,9 +8,10 @@ final class HelperValidationTests: XCTestCase {
     // MARK: - Quarantine destination
 
     func testAcceptsAGenuineQuarantineDirectory() {
-        XCTAssertTrue(HelperValidation.isAcceptableQuarantineDirectory(
-            "/Users/someone/Library/Application Support/MacUninstall/Quarantine/2026-08-03T12-00-00Z"
-        ))
+        let session = "/Library/Application Support/MacUninstall/Quarantine/501/2026-08-03T12-00-00Z-abcd1234"
+        XCTAssertTrue(HelperValidation.isAcceptableQuarantineDirectory(session))
+        XCTAssertTrue(HelperValidation.isAcceptableQuarantineDirectory(session, forUID: 501))
+        XCTAssertFalse(HelperValidation.isAcceptableQuarantineDirectory(session, forUID: 502))
     }
 
     func testRejectsDestinationsOutsideTheQuarantineArea() {
@@ -20,8 +21,11 @@ final class HelperValidationTests: XCTestCase {
             "/Library/LaunchDaemons",
             "/tmp/anywhere",
             "/Users/someone/Documents",
+            "/Users/someone/Library/Application Support/MacUninstall/Quarantine/501/session",
             "/Users/someone/Library/Application Support/SomethingElse",
             "/private/etc",
+            "/Library/Application Support/MacUninstall/Quarantine/notauid/session",
+            "/Library/Application Support/MacUninstall/Quarantine/501/session/nested",
         ] {
             XCTAssertFalse(
                 HelperValidation.isAcceptableQuarantineDirectory(directory),
@@ -34,19 +38,48 @@ final class HelperValidationTests: XCTestCase {
         // Escaping the quarantine area would let the caller place root-owned files
         // anywhere on the system.
         XCTAssertFalse(HelperValidation.isAcceptableQuarantineDirectory(
-            "/Users/someone/Library/Application Support/MacUninstall/Quarantine/../../../../../../System"
+            "/Library/Application Support/MacUninstall/Quarantine/501/../../../../../../System"
         ))
         XCTAssertFalse(HelperValidation.isAcceptableQuarantineDirectory(
-            "/Users/someone/Library/Application Support/MacUninstall/Quarantine/a/../../../../etc"
+            "/Library/Application Support/MacUninstall/Quarantine/501/a/../../../../etc"
+        ))
+        XCTAssertFalse(HelperValidation.isAcceptableQuarantineDirectory(
+            "/Library/Application Support/MacUninstall/Quarantine/501/.."
         ))
     }
 
     func testRejectsAQuarantineRootWithNoSessionFolder() {
-        // The trailing separator is required, so the caller cannot target the root
-        // of the quarantine area itself.
+        // Both `<uid>` and `<session>` are required.
         XCTAssertFalse(HelperValidation.isAcceptableQuarantineDirectory(
-            "/Users/someone/Library/Application Support/MacUninstall/Quarantine"
+            "/Library/Application Support/MacUninstall/Quarantine"
         ))
+        XCTAssertFalse(HelperValidation.isAcceptableQuarantineDirectory(
+            "/Library/Application Support/MacUninstall/Quarantine/501"
+        ))
+    }
+
+    func testRejectsManifestFilesAndTraversalAsQuarantinedItems() {
+        let session = "/Library/Application Support/MacUninstall/Quarantine/501/session-1"
+        XCTAssertTrue(HelperValidation.isQuarantinedItem("\(session)/com.acme.plist", forUID: 501))
+        XCTAssertFalse(HelperValidation.isQuarantinedItem("\(session)/com.acme.plist", forUID: 502))
+        XCTAssertFalse(HelperValidation.isQuarantinedItem("\(session)/MANIFEST.txt", forUID: 501))
+        XCTAssertFalse(HelperValidation.isQuarantinedItem("\(session)/.manifest.jsonl", forUID: 501))
+        XCTAssertFalse(HelperValidation.isQuarantinedItem("\(session)/sub/file.plist", forUID: 501))
+        XCTAssertFalse(HelperValidation.isQuarantinedItem("\(session)/..", forUID: 501))
+    }
+
+    func testHasNoSymlinkComponentsDetectsSymlinks() throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appending(path: "MacUninstallSymTest-\(UUID().uuidString)")
+        let real = root.appending(path: "real")
+        let link = root.appending(path: "link")
+        try fm.createDirectory(at: real, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: link, withDestinationURL: real)
+        defer { try? fm.removeItem(at: root) }
+
+        XCTAssertTrue(HelperValidation.hasNoSymlinkComponents(at: real.appending(path: "child").path))
+        XCTAssertFalse(HelperValidation.hasNoSymlinkComponents(at: link.appending(path: "child").path))
     }
 
     // MARK: - Launchd labels
@@ -82,28 +115,26 @@ final class HelperValidationTests: XCTestCase {
 
 extension HelperValidationTests {
 
-    /// Ownership is repaired from the top of the quarantine area down, because the
-    /// daemon creates the intermediate folders too — and anything it creates as root
-    /// inside a user's Library is unreadable to that user.
     func testQuarantineRootIsTheTopOfTheAppsOwnArea() {
-        let session = "/Users/someone/Library/Application Support/MacUninstall/Quarantine/2026-08-04T21-32-47Z"
+        let session = "/Library/Application Support/MacUninstall/Quarantine/501/2026-08-04T21-32-47Z-abcd1234"
         XCTAssertEqual(
             HelperValidation.quarantineRoot(containing: session),
-            "/Users/someone/Library/Application Support/MacUninstall"
+            "/Library/Application Support/MacUninstall"
         )
     }
 
-    /// It must never hand ownership of something outside the quarantine area.
+    /// It must never return a root for something outside the quarantine vault.
     func testQuarantineRootIsNilForUnacceptableDirectories() {
         for directory in [
             "/Users/someone/Library/Application Support/SomethingElse",
+            "/Users/someone/Library/Application Support/MacUninstall/Quarantine/501/x",
             "/Library/Application Support/MacUninstall/Quarantine/x",
-            "/Users/someone/Library/Application Support/MacUninstall/Quarantine/../../../../..",
-            "/tmp/MacUninstall/Quarantine/x",
+            "/Library/Application Support/MacUninstall/Quarantine/501/../../../../..",
+            "/tmp/MacUninstall/Quarantine/501/x",
         ] {
             XCTAssertNil(
                 HelperValidation.quarantineRoot(containing: directory),
-                "\(directory) must not yield a root to chown"
+                "\(directory) must not yield a root"
             )
         }
     }

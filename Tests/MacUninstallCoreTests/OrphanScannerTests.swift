@@ -246,4 +246,49 @@ final class OrphanScannerTests: XCTestCase {
 
         XCTAssertEqual(groups.map(\.identifier), ["com.large.App", "com.small.App"])
     }
+
+    func testGroupsCaseInsensitively() {
+        let groups = OrphanScanner.grouped([
+            Leftover(
+                url: URL(fileURLWithPath: "/Library/Caches/com.Acme.App"),
+                category: .caches, confidence: .possible, reason: ""
+            ),
+            Leftover(
+                url: URL(fileURLWithPath: "/Library/Preferences/com.acme.app.plist"),
+                category: .preferences, confidence: .possible, reason: ""
+            ),
+        ])
+
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertEqual(groups.first?.leftovers.count, 2)
+    }
+
+    func testLeavesAReceiptAloneWhenInstallPrefixIsApplicationsAndBOMContainsLiveApp() async throws {
+        let receiptPlist = try make("Receipts/com.vendor.pkg.plist")
+        _ = try make("Receipts/com.vendor.pkg.bom")
+        let plist: [String: Any] = [
+            "InstallPrefixPath": "Applications",
+            "PackageIdentifier": "com.vendor.pkg",
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: receiptPlist)
+
+        let installed = AppIdentity(
+            bundleURL: URL(fileURLWithPath: "/Applications/LiveApp.app"),
+            bundleID: "io.vendor.liveapp",
+            displayName: "LiveApp"
+        )
+
+        let scanner = OrphanScanner(
+            locations: [SearchLocation(url: library.appending(path: "Receipts"), category: .receipts)],
+            options: .init(
+                measureSizes: false,
+                safetyCheck: { _ in true },
+                readBOMDirectories: { _ in [".", "./LiveApp.app", "./LiveApp.app/Contents"] }
+            )
+        )
+
+        let groups = await scanner.scan(installedApps: [installed])
+        XCTAssertTrue(groups.isEmpty)
+    }
 }

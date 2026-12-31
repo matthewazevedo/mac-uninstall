@@ -194,7 +194,7 @@ final class RemoverTests: XCTestCase {
 
     private static let fakeQuarantine = URL(
         fileURLWithPath:
-            "/Users/someone/Library/Application Support/MacUninstall/Quarantine/2026-08-08T12-00-00Z"
+            "/Library/Application Support/MacUninstall/Quarantine/501/2026-08-08T12-00-00Z-abcd1234"
     )
 
     /// Two items from different folders routinely share a filename. `mv -f` would
@@ -219,10 +219,9 @@ final class RemoverTests: XCTestCase {
         }
     }
 
-    /// Without this the folder belongs to root, inside the user's own Library, and the
-    /// promise that quarantined items are recoverable is false for everyone who has not
-    /// yet approved the helper.
-    func testFallbackHandsTheQuarantineFolderBackToTheUser() {
+    /// Quarantined privileged items stay in the root-owned vault with both manifests
+    /// so an unprivileged process cannot tamper with them before Undo.
+    func testFallbackKeepsQuarantineVaultRootOwnedAndWritesManifests() {
         let items = [URL(fileURLWithPath: "/Library/LaunchDaemons/com.acme.plist")]
         let script = AppleScriptPrivilegedExecutor.quarantineScript(
             items: items,
@@ -230,10 +229,14 @@ final class RemoverTests: XCTestCase {
             destinations: AppleScriptPrivilegedExecutor.destinations(for: items, in: Self.fakeQuarantine)
         )
 
-        XCTAssertTrue(script.contains("/usr/sbin/chown -R \(getuid()):\(getgid())"), script)
+        XCTAssertTrue(script.contains("/usr/sbin/chown 0:0"), script)
+        XCTAssertTrue(script.contains("/usr/sbin/chown -RP 0:0"), script)
+        XCTAssertTrue(script.contains("/bin/chmod 755"), script)
+        XCTAssertTrue(script.contains("MANIFEST.txt"), script)
+        XCTAssertTrue(script.contains(".manifest.jsonl"), script)
         XCTAssertTrue(
-            script.contains("'/Users/someone/Library/Application Support/MacUninstall'"),
-            "Ownership is repaired from the top of the app's own area down"
+            script.contains("'/Library/Application Support/MacUninstall'"),
+            "Vault permissions cover the top of the app's own area"
         )
     }
 
@@ -261,7 +264,8 @@ final class RemoverTests: XCTestCase {
         XCTAssertEqual(failed, [1])
     }
 
-    /// A restore must not overwrite: the app may have been reinstalled since.
+    /// A restore must not overwrite (including dangling symlinks), guards chown
+    /// against `set -e`, and restores appropriate ownership.
     func testRestoreScriptRefusesToOverwriteAndPutsOwnershipBack() {
         let script = AppleScriptPrivilegedExecutor.restoreScript([
             RestoreRequest(
@@ -270,14 +274,22 @@ final class RemoverTests: XCTestCase {
             )
         ])
 
-        XCTAssertTrue(script.contains("if [ -e '/Library/LaunchDaemons/com.acme.plist' ]"), script)
+        XCTAssertTrue(
+            script.contains("if [ -e '/Library/LaunchDaemons/com.acme.plist' ] || [ -L '/Library/LaunchDaemons/com.acme.plist' ]"),
+            script
+        )
+        XCTAssertTrue(script.contains("/usr/sbin/chown -RP 0:0"), script)
+        XCTAssertTrue(script.contains("|| true"), script)
         // A user-writable launch daemon is a privilege escalation, so a system
-        // location gets root:wheel back rather than the user who owned the copy in
-        // quarantine.
-        XCTAssertEqual(AppleScriptPrivilegedExecutor.ownerSpec(for: "/Library/LaunchDaemons/x"), "0:0")
+        // location gets root:wheel back rather than the user who asked to restore it.
+        XCTAssertEqual(AppleScriptPrivilegedExecutor.ownerSpec(for: "/Library/LaunchDaemons/x", home: "/Users/someone"), "0:0")
         XCTAssertEqual(
-            AppleScriptPrivilegedExecutor.ownerSpec(for: "/Users/someone/Library/Caches/x"),
+            AppleScriptPrivilegedExecutor.ownerSpec(for: "/Users/someone/Library/Caches/x", home: "/Users/someone"),
             "\(getuid()):\(getgid())"
+        )
+        XCTAssertEqual(
+            AppleScriptPrivilegedExecutor.ownerSpec(for: "/Users/other/Library/Caches/x", home: "/Users/someone"),
+            "0:0"
         )
     }
 }

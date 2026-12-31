@@ -139,7 +139,12 @@ public struct ScanResult: Sendable, Codable {
         LeftoverCategory.allCases.compactMap { category in
             let items = leftovers
                 .filter { $0.category == category }
-                .sorted { ($0.confidence, $0.url.path) > ($1.confidence, $1.url.path) }
+                .sorted {
+                    if $0.confidence != $1.confidence {
+                        return $0.confidence > $1.confidence
+                    }
+                    return $0.url.path < $1.url.path
+                }
             return items.isEmpty ? nil : (category, items)
         }
     }

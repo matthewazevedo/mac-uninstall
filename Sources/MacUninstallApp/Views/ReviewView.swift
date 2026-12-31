@@ -165,7 +165,7 @@ struct ReviewView: View {
     }
 
     private var confirmationMessage: String {
-        var message = "\(result.identity.displayName) will be quit first. "
+        var message = model.isOrphanTarget ? "" : "\(result.identity.displayName) will be quit first. "
         message += model.selectionNeedsAdmin
             ? "Nothing is erased: user files go to the Trash and system files are moved to a quarantine folder."
             : "Nothing is erased — everything goes to the Trash."

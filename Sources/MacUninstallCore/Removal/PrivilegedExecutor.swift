@@ -103,6 +103,17 @@ public struct AppleScriptPrivilegedExecutor: PrivilegedExecutor {
     public func quarantine(items: [URL], into directory: URL) async throws -> QuarantineResult {
         guard !items.isEmpty else { return QuarantineResult() }
 
+        guard HelperValidation.isAcceptableQuarantineDirectory(
+            directory.path, forUID: getuid()
+        ) else {
+            throw RemovalError.helperUnavailable("Rejected an unacceptable quarantine destination.")
+        }
+        for item in items {
+            if let rejection = ProtectedPaths.rejection(for: item) {
+                throw RemovalError.refusedUnsafePath(item, rejection)
+            }
+        }
+
         let destinations = Self.destinations(for: items, in: directory)
         let output = try await run(script: Self.quarantineScript(
             items: items, into: directory, destinations: destinations
@@ -131,7 +142,7 @@ public struct AppleScriptPrivilegedExecutor: PrivilegedExecutor {
 
         for item in items {
             var destination = directory.appending(path: item.lastPathComponent).path
-            if used.contains(destination) {
+            if used.contains(destination) || HelperValidation.pathExists(destination) {
                 destination = directory
                     .appending(path: "\(UUID().uuidString)-\(item.lastPathComponent)").path
             }
@@ -146,42 +157,65 @@ public struct AppleScriptPrivilegedExecutor: PrivilegedExecutor {
         into directory: URL,
         destinations: [String: String]
     ) -> String {
-        let manifest = directory.appending(path: "MANIFEST.txt").path
+        let manifest = directory.appending(path: HelperValidation.manifestTextFilename).path
+        let manifestJSONL = directory.appending(path: HelperValidation.manifestJSONLFilename).path
+        let base = HelperValidation.privilegedQuarantineBase
+        let root = HelperValidation.quarantineRoot(containing: directory.path)
+            ?? (base as NSString).deletingLastPathComponent
+        let uidDir = (directory.path as NSString).deletingLastPathComponent
+
         var script = "/bin/mkdir -p \(shellQuote(directory.path))\n"
+        // Keep the quarantine vault root-owned and 0755 (traversable/readable for
+        // Finder and undo checks, writable only by root). Guarded with `|| true` so
+        // permission quirks never abort a batch under `set -e`.
+        for dir in [root, base, uidDir, directory.path] {
+            script += "/usr/sbin/chown 0:0 \(shellQuote(dir)) || true\n"
+            script += "/bin/chmod 755 \(shellQuote(dir)) || true\n"
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
 
         for (index, item) in items.enumerated() {
             guard let destination = destinations[item.path] else { continue }
+            let entry = QuarantineManifestEntry(
+                originalPath: item.path,
+                quarantinedPath: destination
+            )
+            let jsonLine = (try? encoder.encode(entry))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+
             // `if` rather than `&&`: the script runs under `set -e`, so one failed
             // move would otherwise abandon every item after it and report the whole
             // batch as failed — including the items that had already moved.
             script += "if /bin/mv -f \(shellQuote(item.path)) \(shellQuote(destination)); then "
             script += "/usr/bin/printf '%s\\n' \(shellQuote(item.path)) >> \(shellQuote(manifest)); "
+            if !jsonLine.isEmpty {
+                script += "/usr/bin/printf '%s\\n' \(shellQuote(jsonLine)) >> \(shellQuote(manifestJSONL)); "
+            }
+            script += "(/usr/sbin/chown -RP 0:0 \(shellQuote(destination)) || true); "
             script += "else echo \"\(failureMarker) \(index)\"; fi\n"
         }
 
-        script += ownershipCommand(forQuarantine: directory)
+        script += "/bin/chmod 644 \(shellQuote(manifest)) || true\n"
+        script += "/bin/chmod 600 \(shellQuote(manifestJSONL)) || true\n"
         return script
-    }
-
-    /// Hands the quarantine tree back to the user who owns it.
-    ///
-    /// Everything above ran as root, so without this the folder and everything in it
-    /// belongs to root — inside the user's own Library, where it can be neither opened
-    /// nor restored without authenticating. The daemon does exactly this, for exactly
-    /// this reason (`HelperService.handOwnershipToUser`). Skipping it here would make
-    /// the promise that quarantined items are recoverable false for every user who has
-    /// not yet approved the helper, which is all of them on a first run.
-    static func ownershipCommand(forQuarantine directory: URL) -> String {
-        // The whole app-owned tree, not just this session's folder, so the
-        // intermediate directories `mkdir -p` created are handed over too.
-        let target = HelperValidation.quarantineRoot(containing: directory.path) ?? directory.path
-        return "/usr/sbin/chown -R \(getuid()):\(getgid()) \(shellQuote(target))\n"
     }
 
     // MARK: - Restore
 
     public func restore(_ items: [RestoreRequest]) async throws -> [String: String] {
         guard !items.isEmpty else { return [:] }
+
+        for item in items {
+            let original = URL(fileURLWithPath: item.originalPath)
+            if let rejection = ProtectedPaths.rejection(for: original) {
+                throw RemovalError.refusedUnsafePath(original, rejection)
+            }
+            guard HelperValidation.isQuarantinedItem(item.quarantinedPath, forUID: getuid()) else {
+                throw RemovalError.helperUnavailable("Refused to restore an item outside quarantine.")
+            }
+        }
 
         let output = try await run(script: Self.restoreScript(items))
 
@@ -197,12 +231,13 @@ public struct AppleScriptPrivilegedExecutor: PrivilegedExecutor {
         for (index, item) in items.enumerated() {
             let parent = (item.originalPath as NSString).deletingLastPathComponent
             // Never overwrite: something may have been reinstalled into that path
-            // since the removal, and putting the old copy back would destroy it.
-            script += "if [ -e \(shellQuote(item.originalPath)) ]; then "
+            // (including a dangling symlink) since the removal.
+            script += "if [ -e \(shellQuote(item.originalPath)) ] || [ -L \(shellQuote(item.originalPath)) ]; then "
             script += "echo \"\(failureMarker) \(index)\"; "
             script += "elif /bin/mkdir -p \(shellQuote(parent)) "
             script += "&& /bin/mv -f \(shellQuote(item.quarantinedPath)) \(shellQuote(item.originalPath)); then "
-            script += "/usr/sbin/chown -R \(ownerSpec(for: item.originalPath)) \(shellQuote(item.originalPath)); "
+            // Guard chown so an immutable flag cannot abort subsequent items under `set -e`.
+            script += "(/usr/sbin/chown -RP \(ownerSpec(for: item.originalPath)) \(shellQuote(item.originalPath)) || true); "
             script += "else echo \"\(failureMarker) \(index)\"; fi\n"
         }
         return script
@@ -210,12 +245,15 @@ public struct AppleScriptPrivilegedExecutor: PrivilegedExecutor {
 
     /// Ownership a restored item should have, from where it is going back to.
     ///
-    /// Quarantined items were handed to the user so the folder could be opened, so a
-    /// straight move back would leave a user-writable file in a system location — and
-    /// a user-writable launch daemon is a local privilege escalation, which is the
-    /// kind of thing this app exists to clean up rather than create.
-    static func ownerSpec(for destination: String) -> String {
-        destination.hasPrefix("/Users/") ? "\(getuid()):\(getgid())" : "0:0"
+    /// A user-writable launch daemon is a local privilege escalation, so anything
+    /// outside the user's home directory gets `root:wheel` (`0:0`).
+    static func ownerSpec(
+        for destination: String,
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> String {
+        let normalizedHome = URL(fileURLWithPath: home).standardizedFileURL.path.lowercased()
+        let lowerDest = URL(fileURLWithPath: destination).standardizedFileURL.path.lowercased()
+        return lowerDest.hasPrefix(normalizedHome + "/") ? "\(getuid()):\(getgid())" : "0:0"
     }
 
     // MARK: - Launchd
@@ -254,27 +292,68 @@ public struct AppleScriptPrivilegedExecutor: PrivilegedExecutor {
         return directory
     }
 
-    /// - Returns: Whatever the script wrote to standard output, which is how it
-    ///   reports the items it could not move.
-    @MainActor
-    private func runWithAdministratorPrivileges(scriptPath: String) throws -> String {
-        let source = """
-        do shell script "/bin/sh " & quoted form of "\(scriptPath)" with administrator privileges
-        """
+    /// Executes `osascript` off the main actor so the password prompt and file moves
+    /// never freeze the UI. `scriptPath` is passed as an `argv` argument rather than
+    /// interpolated into AppleScript source.
+    private func runWithAdministratorPrivileges(scriptPath: String) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                process.arguments = [
+                    "-e", "on run argv",
+                    "-e", "do shell script \"/bin/sh \" & quoted form of (item 1 of argv) with administrator privileges",
+                    "-e", "end run",
+                    "--", scriptPath,
+                ]
 
-        guard let appleScript = NSAppleScript(source: source) else {
-            throw RemovalError.authorizationFailed
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
+
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(throwing: RemovalError.authorizationFailed)
+                    return
+                }
+
+                // Drain both pipes concurrently before waiting to avoid pipe-buffer deadlocks.
+                final class DataBox: @unchecked Sendable {
+                    var data = Data()
+                }
+                let outBox = DataBox()
+                let errBox = DataBox()
+                let group = DispatchGroup()
+
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+
+                process.waitUntilExit()
+                group.wait()
+
+                guard process.terminationStatus == 0 else {
+                    let stderrText = String(data: errBox.data, encoding: .utf8) ?? ""
+                    let cancelled = stderrText.contains("(-128)") || stderrText.contains("User canceled")
+                    continuation.resume(
+                        throwing: cancelled ? RemovalError.authorizationCancelled : RemovalError.authorizationFailed
+                    )
+                    return
+                }
+
+                continuation.resume(returning: String(data: outBox.data, encoding: .utf8) ?? "")
+            }
         }
-
-        var errorInfo: NSDictionary?
-        let result = appleScript.executeAndReturnError(&errorInfo)
-
-        if let errorInfo {
-            let code = errorInfo[NSAppleScript.errorNumber] as? Int ?? 0
-            // -128 is the standard "user cancelled" code.
-            throw code == -128 ? RemovalError.authorizationCancelled : RemovalError.authorizationFailed
-        }
-        return result.stringValue ?? ""
     }
 
     static func failedIndices(in output: String) -> [Int] {

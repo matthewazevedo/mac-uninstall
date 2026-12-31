@@ -48,21 +48,91 @@ public final class AppModel {
     /// What the summary screen is reporting on.
     public private(set) var summaryTitle: String = ""
 
-    /// True while the review screen is showing orphans rather than an installed app.
-    private var isOrphanTarget = false
+    public struct Dependencies: Sendable {
+        public var scanApp: @Sendable (AppIdentity, [AppIdentity]) async -> ScanResult
+        public var measureSizes: @Sendable ([Leftover]) async -> [Leftover]
+        public var scanOrphans: @Sendable ([AppIdentity]) async -> [OrphanGroup]
+        public var installedApps: @Sendable () -> [AppIdentity]
 
-    /// Bumped whenever the user navigates away. A scan that finishes after that
-    /// belongs to a screen they already left, so it must not pull them back to it.
+        public init(
+            scanApp: @escaping @Sendable (AppIdentity, [AppIdentity]) async -> ScanResult = { identity, known in
+                let scanner = AppScanner()
+                let enriched = scanner.enrichWithSignature(identity)
+                let target = identity.bundleURL.standardizedFileURL.path
+                let apps = known.isEmpty ? scanner.installedApps() : known
+                let otherApps = apps.filter { $0.bundleURL.standardizedFileURL.path != target }
+                let excludedIdentifiers = Set(
+                    otherApps.flatMap(\.strongIdentifiers).map { $0.lowercased() }
+                )
+
+                var result = await LeftoverScanner(
+                    options: .init(measureSizes: false, excludedIdentifiers: excludedIdentifiers)
+                ).scan(for: enriched)
+
+                // A vendor's apps share group containers, and the team-ID rule that
+                // finds them cannot tell whose they are. Anything another installed
+                // app is entitled to stays put.
+                let others = otherApps.compactMap { app in
+                    SigningInfo.read(bundleURL: app.bundleURL).map {
+                        SharedContainers.OtherApp(name: app.displayName, signing: $0)
+                    }
+                }
+                let split = SharedContainers.partition(result.leftovers, usedBy: others)
+                result.leftovers = split.kept
+                result.sharedWithOtherApps = split.shared
+                return result
+            },
+            measureSizes: @escaping @Sendable ([Leftover]) async -> [Leftover] = { leftovers in
+                await LeftoverScanner(locations: []).measureSizes(for: leftovers)
+            },
+            scanOrphans: @escaping @Sendable ([AppIdentity]) async -> [OrphanGroup] = { known in
+                let scanner = AppScanner()
+                var apps = known.isEmpty ? scanner.installedApps() : known
+                // This app's own preferences are not an orphan, even when it is
+                // running from a build directory rather than /Applications.
+                if let identifier = Bundle.main.bundleIdentifier {
+                    apps.append(AppIdentity(
+                        bundleURL: Bundle.main.bundleURL,
+                        bundleID: identifier,
+                        displayName: "Mac Uninstall"
+                    ))
+                }
+                return await OrphanScanner().scan(installedApps: apps)
+            },
+            installedApps: @escaping @Sendable () -> [AppIdentity] = {
+                AppScanner().installedApps()
+            }
+        ) {
+            self.scanApp = scanApp
+            self.measureSizes = measureSizes
+            self.scanOrphans = scanOrphans
+            self.installedApps = installedApps
+        }
+    }
+
+    /// True while the review screen is showing orphans rather than an installed app.
+    public private(set) var isOrphanTarget = false
+
+    /// True while a removal or restore is actively running and navigation must be locked.
+    public var isBusy: Bool { phase == .removing || phase == .restoring }
+
+    /// Bumped whenever the user navigates or starts a new scan. A task that finishes
+    /// after that belongs to a screen they already left, so it must not overwrite it.
     private var navigationGeneration = 0
+    private var activeScanTask: Task<Void, Never>?
+    private var activeSizeTask: Task<Void, Never>?
 
     private let scanner = AppScanner()
     private let receipts = ReceiptStore()
+    private let dependencies: Dependencies
 
     /// One client for the app's lifetime so the XPC connection is reused rather than
     /// rebuilt for every request.
     private let helper = HelperClient()
 
-    public init() {}
+    public init(dependencies: Dependencies = .init()) {
+        self.dependencies = dependencies
+    }
 
     // MARK: - Derived
 
@@ -192,9 +262,9 @@ public final class AppModel {
     }
 
     public func loadInstalledApps() {
-        let scanner = self.scanner
+        let load = dependencies.installedApps
         Task {
-            let apps = await Task.detached { scanner.installedApps() }.value
+            let apps = await Task.detached { load() }.value
             self.installedApps = apps
         }
     }
@@ -207,6 +277,7 @@ public final class AppModel {
 
     /// Handles an app dropped onto the window.
     public func handleDrop(url: URL) {
+        guard !isBusy else { return }
         guard url.pathExtension.lowercased() == "app" else {
             errorMessage = "\(url.lastPathComponent) is not an application."
             return
@@ -219,49 +290,35 @@ public final class AppModel {
     }
 
     public func scan(_ identity: AppIdentity) {
+        guard !isBusy else { return }
+        activeScanTask?.cancel()
+        activeSizeTask?.cancel()
+        navigationGeneration += 1
+        let generation = navigationGeneration
+
         errorMessage = nil
         report = nil
+        scanResult = nil
+        selectedPaths = []
+        isOrphanTarget = false
         phase = .scanning(appName: identity.displayName)
 
-        let scanner = self.scanner
         let known = installedApps
-        let generation = navigationGeneration
-        Task {
+        let scanApp = dependencies.scanApp
+        activeScanTask = Task {
             // Signature lookup and the sweep are both blocking work; keep them off
             // the main actor so the progress UI stays responsive.
-            //
-            // Sizes are deliberately skipped here. Measuring a multi-gigabyte support
-            // folder takes seconds, and the list is useful the moment it exists.
-            let result = await Task.detached { () -> ScanResult in
-                let enriched = scanner.enrichWithSignature(identity)
-                var result = await LeftoverScanner(options: .init(measureSizes: false))
-                    .scan(for: enriched)
-
-                // A vendor's apps share group containers, and the team-ID rule that
-                // finds them cannot tell whose they are. Anything another installed
-                // app is entitled to stays put.
-                let target = identity.bundleURL.standardizedFileURL.path
-                let apps = known.isEmpty ? scanner.installedApps() : known
-                let others = apps
-                    .filter { $0.bundleURL.standardizedFileURL.path != target }
-                    .compactMap { app in
-                        SigningInfo.read(bundleURL: app.bundleURL).map {
-                            SharedContainers.OtherApp(name: app.displayName, signing: $0)
-                        }
-                    }
-                let split = SharedContainers.partition(result.leftovers, usedBy: others)
-                result.leftovers = split.kept
-                result.sharedWithOtherApps = split.shared
-                return result
+            let result = await Task.detached {
+                await scanApp(identity, known)
             }.value
 
-            guard generation == self.navigationGeneration else { return }
+            guard !Task.isCancelled, generation == self.navigationGeneration else { return }
             self.scanResult = result
             self.selectedPaths = Set(
                 result.leftovers.filter { $0.confidence.selectedByDefault }.map(\.id)
             )
             self.phase = .reviewing
-            self.measureSizes(for: result)
+            self.measureSizes(for: result, generation: generation)
         }
     }
 
@@ -273,31 +330,27 @@ public final class AppModel {
     /// been dragged to the Trash there is no identity left to match against, which is
     /// exactly when people go looking for a tool like this.
     public func findOrphans() {
+        guard !isBusy else { return }
+        activeScanTask?.cancel()
+        activeSizeTask?.cancel()
+        navigationGeneration += 1
+        let generation = navigationGeneration
+
         errorMessage = nil
         report = nil
         scanResult = nil
+        selectedPaths = []
         isOrphanTarget = false
         phase = .findingOrphans
 
-        let scanner = self.scanner
         let known = installedApps
-        let generation = navigationGeneration
-        Task {
-            let groups = await Task.detached { () -> [OrphanGroup] in
-                var apps = known.isEmpty ? scanner.installedApps() : known
-                // This app's own preferences are not an orphan, even when it is
-                // running from a build directory rather than /Applications.
-                if let identifier = Bundle.main.bundleIdentifier {
-                    apps.append(AppIdentity(
-                        bundleURL: Bundle.main.bundleURL,
-                        bundleID: identifier,
-                        displayName: "Mac Uninstall"
-                    ))
-                }
-                return await OrphanScanner().scan(installedApps: apps)
+        let scanOrphans = dependencies.scanOrphans
+        activeScanTask = Task {
+            let groups = await Task.detached {
+                await scanOrphans(known)
             }.value
 
-            guard generation == self.navigationGeneration else { return }
+            guard !Task.isCancelled, generation == self.navigationGeneration else { return }
             self.orphanGroups = groups
             self.phase = .orphans
         }
@@ -305,6 +358,11 @@ public final class AppModel {
 
     /// Opens one group of orphans in the ordinary review screen.
     public func inspect(_ group: OrphanGroup) {
+        guard !isBusy else { return }
+        activeScanTask?.cancel()
+        activeSizeTask?.cancel()
+        navigationGeneration += 1
+
         isOrphanTarget = true
         scanResult = ScanResult(
             identity: .orphan(identifier: group.identifier),
@@ -319,14 +377,16 @@ public final class AppModel {
     }
 
     /// Fills in sizes after the list is already on screen.
-    private func measureSizes(for result: ScanResult) {
+    private func measureSizes(for result: ScanResult, generation: Int) {
         let leftovers = result.leftovers
         let scannedBundle = result.identity.bundleURL
+        let measure = dependencies.measureSizes
 
-        Task {
+        activeSizeTask = Task {
             let measured = await Task.detached {
-                await LeftoverScanner().measureSizes(for: leftovers)
+                await measure(leftovers)
             }.value
+            guard !Task.isCancelled, generation == self.navigationGeneration else { return }
             self.applyMeasuredSizes(measured, from: scannedBundle)
         }
     }
@@ -381,7 +441,8 @@ public final class AppModel {
     // MARK: - Removal
 
     public func performRemoval() {
-        guard let scanResult, !selectedLeftovers.isEmpty else { return }
+        guard phase == .reviewing, let scanResult, !selectedLeftovers.isEmpty else { return }
+        activeSizeTask?.cancel()
         phase = .removing
         lastAction = .removal
         summaryTitle = scanResult.identity.displayName
@@ -422,7 +483,9 @@ public final class AppModel {
 
     /// Puts the last removal back.
     public func undoLastRemoval() {
-        guard let receipt = undoableReceipt else { return }
+        guard !isBusy, let receipt = undoableReceipt else { return }
+        activeScanTask?.cancel()
+        activeSizeTask?.cancel()
         phase = .restoring
         lastAction = .restore
         summaryTitle = receipt.appName
@@ -499,6 +562,8 @@ public final class AppModel {
     }
 
     private func leaveCurrentScreen() {
+        activeScanTask?.cancel()
+        activeSizeTask?.cancel()
         navigationGeneration += 1
         scanResult = nil
         selectedPaths = []

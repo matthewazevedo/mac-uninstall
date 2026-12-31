@@ -20,17 +20,24 @@ public struct LeftoverScanner: Sendable {
         /// It is injectable purely so the scanner can be tested against a temporary
         /// directory tree.
         public var safetyCheck: @Sendable (URL) -> Bool
+        /// Strong identifiers belonging to *other* installed apps. Deep plist
+        /// inspection skips files owned by these identifiers so launchers, firewall
+        /// rules, and window managers that merely reference another app's bundle ID
+        /// are not surfaced as false positives.
+        public var excludedIdentifiers: Set<String>
 
         public init(
             deepInspectPlists: Bool = true,
             deepInspectMaxBytes: Int = 2 * 1024 * 1024,
             measureSizes: Bool = true,
-            safetyCheck: @escaping @Sendable (URL) -> Bool = { ProtectedPaths.isSafeToRemove($0) }
+            safetyCheck: @escaping @Sendable (URL) -> Bool = { ProtectedPaths.isSafeToRemove($0) },
+            excludedIdentifiers: Set<String> = []
         ) {
             self.deepInspectPlists = deepInspectPlists
             self.deepInspectMaxBytes = deepInspectMaxBytes
             self.measureSizes = measureSizes
             self.safetyCheck = safetyCheck
+            self.excludedIdentifiers = Set(excludedIdentifiers.map { $0.lowercased() })
         }
     }
 
@@ -110,11 +117,17 @@ public struct LeftoverScanner: Sendable {
         )
     }
 
-    /// Strongest evidence first, with any path that turned up twice kept once.
+    /// Strongest evidence first, breaking ties alphabetically ascending (`A -> Z`),
+    /// with any path that turned up twice kept once.
     static func ordered(_ leftovers: [Leftover]) -> [Leftover] {
         var seen: Set<String> = []
         return leftovers
-            .sorted { ($0.confidence, $0.url.path) > ($1.confidence, $1.url.path) }
+            .sorted {
+                if $0.confidence != $1.confidence {
+                    return $0.confidence > $1.confidence
+                }
+                return $0.url.path < $1.url.path
+            }
             .filter { seen.insert($0.url.standardizedFileURL.path).inserted }
     }
 
@@ -142,6 +155,7 @@ public struct LeftoverScanner: Sendable {
         }
 
         for entry in entries {
+            if Task.isCancelled { break }
             let isDirectory = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             let path = entry.standardizedFileURL.path
             guard !claimed.contains(path) else { continue }
@@ -256,6 +270,15 @@ public struct LeftoverScanner: Sendable {
     private func deepEvidence(in url: URL, identity: AppIdentity) -> String? {
         guard !Matcher.isAppleOwned(name: url.lastPathComponent) else { return nil }
 
+        if !options.excludedIdentifiers.isEmpty {
+            let stem = Matcher.stem(of: url.lastPathComponent, isDirectory: false).lowercased()
+            if options.excludedIdentifiers.contains(where: {
+                !$0.isEmpty && Matcher.matchesIdentifier(stem: stem, identifier: $0)
+            }) {
+                return nil
+            }
+        }
+
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? Int,
               size <= options.deepInspectMaxBytes,
@@ -293,6 +316,7 @@ public struct LeftoverScanner: Sendable {
     private func measure(_ leftovers: [Leftover]) async -> [Leftover] {
         await withTaskGroup(of: (String, DiskSize.Measurement?).self) { group in
             for leftover in leftovers {
+                if Task.isCancelled { break }
                 let url = leftover.url
                 group.addTask { (url.path, DiskSize.ofItem(at: url)) }
             }
@@ -342,16 +366,22 @@ enum DiskSize {
             )
         }
 
+        // Do not skip hidden files: app data folders routinely hold `.cache`,
+        // `.venv`, or other dot-directories that make up most of their footprint.
         guard let enumerator = fm.enumerator(
             at: url,
             includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
+            options: []
         ) else { return nil }
 
         var total: Int64 = 0
         var count = 0
         var isPartial = false
         for case let child as URL in enumerator {
+            if Task.isCancelled {
+                isPartial = true
+                break
+            }
             count += 1
             if count > limit {
                 isPartial = true

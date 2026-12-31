@@ -65,16 +65,31 @@ struct AppListSidebar: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .disabled(model.isBusy)
     }
 }
 
-/// Renders a bundle's real icon at a fixed size.
+/// Renders a bundle's real icon at a fixed size, cached to avoid repeated LaunchServices
+/// lookups during SwiftUI re-renders.
+@MainActor
 struct AppIcon: View {
+    private static let cache = NSCache<NSString, NSImage>()
+
     let url: URL
     var size: CGFloat = 22
 
+    private var icon: NSImage {
+        let key = url.path as NSString
+        if let cached = Self.cache.object(forKey: key) {
+            return cached
+        }
+        let image = NSWorkspace.shared.icon(forFile: url.path)
+        Self.cache.setObject(image, forKey: key)
+        return image
+    }
+
     var body: some View {
-        Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+        Image(nsImage: icon)
             .resizable()
             .frame(width: size, height: size)
     }

@@ -121,27 +121,27 @@ public struct AppScanner: Sendable {
         return identity
     }
 
-    /// Fills in team identifier and signing organisation by inspecting the signature.
+    /// Fills in team identifier and signing organisation by inspecting the signature
+    /// in-process via Security framework (avoiding a `codesign` subprocess).
     ///
     /// The signing organisation is the most reliable source of a vendor name, which is
     /// what matches folders like `~/Library/Application Support/Microsoft`.
     public func enrichWithSignature(_ identity: AppIdentity) -> AppIdentity {
         var identity = identity
-        guard let output = Self.runCodesign(on: identity.bundleURL) else { return identity }
-
-        for line in output.split(separator: "\n") {
-            if line.hasPrefix("TeamIdentifier=") {
-                let value = String(line.dropFirst("TeamIdentifier=".count))
-                if value != "not set" { identity.teamID = value }
-            } else if line.hasPrefix("Authority=Developer ID Application: ")
-                        || line.hasPrefix("Authority=Apple Mac OS Application Signing") {
-                identity.signingOrganization = Self.organization(fromAuthority: String(line))
-            }
+        if let info = SigningInfo.read(bundleURL: identity.bundleURL),
+           let teamID = info.teamID {
+            identity.teamID = teamID
+        }
+        if let authority = SigningInfo.signingAuthority(bundleURL: identity.bundleURL),
+           authority.hasPrefix("Developer ID Application: ") {
+            identity.signingOrganization = Self.organization(fromAuthority: authority)
         }
         return identity
     }
 
-    /// Extracts `Anthropic PBC` from `Authority=Developer ID Application: Anthropic PBC (Q6L2SF6YDW)`.
+    /// Extracts `Anthropic PBC` from either
+    /// `Authority=Developer ID Application: Anthropic PBC (Q6L2SF6YDW)` or
+    /// `Developer ID Application: Anthropic PBC (Q6L2SF6YDW)`.
     static func organization(fromAuthority line: String) -> String? {
         guard let colon = line.firstIndex(of: ":") else { return nil }
         var value = String(line[line.index(after: colon)...])
@@ -267,26 +267,5 @@ public struct AppScanner: Sendable {
     /// its own `~/Library/Containers/<bundle id>` — fail.
     static func readInfo(at bundleURL: URL) -> [String: Any] {
         Bundle(url: bundleURL)?.infoDictionary ?? readPlist(at: bundleURL.appending(path: "Contents/Info.plist")) ?? [:]
-    }
-
-    static func runCodesign(on bundleURL: URL) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        process.arguments = ["-dv", "--verbose=2", bundleURL.path]
-
-        let pipe = Pipe()
-        // codesign writes its description to stderr.
-        process.standardError = pipe
-        process.standardOutput = Pipe()
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return String(data: data, encoding: .utf8)
     }
 }

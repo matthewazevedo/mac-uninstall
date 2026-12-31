@@ -46,3 +46,12 @@ jobs:
 
       - name: Run tests
         run: swift test
+
+      - name: Assemble ad-hoc debug bundle
+        # Exercises icon generation, bundle layout, plist generation, and signing.
+        env:
+          MACUNINSTALL_SIGN_IDENTITY: "-"
+        run: |
+          Scripts/build-app.sh debug
+          plutil -lint dist/MacUninstall.app/Contents/Info.plist
+          plutil -lint dist/MacUninstall.app/Contents/Library/LaunchDaemons/com.macuninstall.helper.plist

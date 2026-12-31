@@ -104,16 +104,17 @@ public actor HelperClient: PrivilegedExecutor {
                 options: .privileged
             )
             new.remoteObjectInterface = NSXPCInterface(with: HelperProtocol.self)
+            let connectionID = ObjectIdentifier(new)
             // `self` is bound to an immutable local before the inner Task captures it.
             // Capturing the weak optional directly is a mutable capture, which strict
             // concurrency rejects when the handler is passed as a `sending` parameter.
             new.invalidationHandler = { [weak self] in
                 guard let self else { return }
-                Task { await self.clearConnection() }
+                Task { await self.clearConnection(matching: connectionID) }
             }
             new.interruptionHandler = { [weak self] in
                 guard let self else { return }
-                Task { await self.clearConnection() }
+                Task { await self.clearConnection(matching: connectionID) }
             }
             new.resume()
             connection = new
@@ -125,9 +126,10 @@ public actor HelperClient: PrivilegedExecutor {
         return connection
     }
 
-    private func clearConnection() {
-        connection?.invalidate()
-        connection = nil
+    private func clearConnection(matching id: ObjectIdentifier) {
+        guard let connection, ObjectIdentifier(connection) == id else { return }
+        connection.invalidate()
+        self.connection = nil
     }
 
     // MARK: - PrivilegedExecutor
@@ -201,10 +203,13 @@ public actor HelperClient: PrivilegedExecutor {
     }
 
     public func bootoutDaemon(label: String) async throws {
-        let _: String? = try await withProxy { proxy, finish in
+        let errorMessage: String? = try await withProxy { proxy, finish in
             proxy.bootoutDaemon(label: label) { message in
                 finish(.success(message))
             }
+        }
+        if let errorMessage {
+            throw RemovalError.helperUnavailable(errorMessage)
         }
     }
 

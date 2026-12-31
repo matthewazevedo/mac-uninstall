@@ -22,9 +22,65 @@ public struct SigningInfo: Sendable, Hashable {
     ///
     /// Validation is not the point — a damaged signature still says which containers
     /// the app expects to use — and skipping it keeps this cheap enough to run over
-    /// every installed app, where ``AppScanner/enrichWithSignature(_:)`` spawns a
-    /// `codesign` subprocess per bundle.
+    /// every installed app. Also inspects nested extensions, login items, XPC services,
+    /// and helpers, because macOS apps frequently declare app-group entitlements on a
+    /// companion `.appex` rather than on the outer `.app`.
     public static func read(bundleURL: URL) -> SigningInfo? {
+        var teamID: String?
+        var groups: Set<String> = []
+        var readAny = false
+
+        if let outer = readSingle(bundleURL: bundleURL) {
+            teamID = outer.teamID
+            groups.formUnion(outer.appGroups)
+            readAny = true
+        }
+
+        let fm = FileManager.default
+        let nestedDirs = [
+            "Contents/PlugIns",
+            "Contents/Library/LoginItems",
+            "Contents/XPCServices",
+            "Contents/Helpers",
+        ]
+        for dir in nestedDirs {
+            let dirURL = bundleURL.appending(path: dir)
+            guard let entries = try? fm.contentsOfDirectory(
+                at: dirURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+            ) else { continue }
+            for entry in entries {
+                guard ["appex", "app", "xpc"].contains(entry.pathExtension.lowercased()),
+                      let nested = readSingle(bundleURL: entry) else { continue }
+                groups.formUnion(nested.appGroups)
+                if teamID == nil { teamID = nested.teamID }
+                readAny = true
+            }
+        }
+
+        return readAny ? SigningInfo(teamID: teamID, appGroups: groups) : nil
+    }
+
+    /// Reads the leaf signing certificate's subject summary (e.g.
+    /// `"Developer ID Application: Acme PBC (TEAMID)"`) in-process without spawning
+    /// `/usr/bin/codesign`.
+    public static func signingAuthority(bundleURL: URL) -> String? {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+              let staticCode else { return nil }
+
+        var info: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(staticCode, flags, &info) == errSecSuccess,
+              let dictionary = info as? [String: Any],
+              let certificates = dictionary[kSecCodeInfoCertificates as String] as? [SecCertificate],
+              let leaf = certificates.first else {
+            return nil
+        }
+
+        return SecCertificateCopySubjectSummary(leaf) as String?
+    }
+
+    private static func readSingle(bundleURL: URL) -> SigningInfo? {
         var staticCode: SecStaticCode?
         guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
               let staticCode else { return nil }

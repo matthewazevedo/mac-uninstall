@@ -192,4 +192,23 @@ final class LeftoverScannerTests: XCTestCase {
         XCTAssertTrue(result.isIncomplete)
         XCTAssertEqual(result.inaccessibleLocations.count, 1)
     }
+
+    func testDeepInspectionSkipsPlistsOwnedByOtherInstalledApps() async throws {
+        let prefs = try makeDir("Library/Preferences")
+        try makeFile(
+            "Library/Preferences/com.raycast.macos.plist",
+            contents: "<plist><string>com.acmesoft.Sketchpad</string></plist>"
+        )
+
+        let scanner = LeftoverScanner(
+            locations: [.init(url: prefs, category: .preferences)],
+            options: .init(
+                measureSizes: false,
+                safetyCheck: { _ in true },
+                excludedIdentifiers: ["com.raycast.macos"]
+            )
+        )
+        let result = await scanner.scan(for: identity(bundleURL: root.appending(path: "Applications/Nope.app")))
+        XCTAssertTrue(result.leftovers.isEmpty)
+    }
 }

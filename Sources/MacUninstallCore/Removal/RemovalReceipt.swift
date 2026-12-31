@@ -113,7 +113,7 @@ public struct ReceiptStore: Sendable {
     /// Trash makes a receipt useless, and offering an undo that cannot work is worse
     /// than not offering one.
     public func isRestorable(_ receipt: RemovalReceipt) -> Bool {
-        receipt.items.contains { FileManager.default.fileExists(atPath: $0.currentPath) }
+        receipt.items.contains { HelperValidation.pathExists($0.currentPath) }
     }
 
     public func delete(_ receipt: RemovalReceipt) {

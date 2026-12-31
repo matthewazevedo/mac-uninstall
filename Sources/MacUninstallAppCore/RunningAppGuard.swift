@@ -10,39 +10,79 @@ import MacUninstallCore
 @MainActor
 public enum RunningAppGuard {
 
-    public struct RunningProcess: Sendable, Identifiable {
+    public struct RunningProcess: Sendable, Identifiable, Equatable {
         public var id: pid_t { pid }
         public var pid: pid_t
         public var name: String
         public var bundleID: String?
+
+        public init(pid: pid_t, name: String, bundleID: String?) {
+            self.pid = pid
+            self.name = name
+            self.bundleID = bundleID
+        }
     }
 
-    /// Returns processes belonging to this app, including helpers under the same
-    /// reverse-DNS prefix, which are what usually keep running after the main quit.
-    public static func runningProcesses(for identity: AppIdentity) -> [RunningProcess] {
-        let prefix = identity.reverseDNSPrefix?.lowercased()
+    struct Candidate: Sendable {
+        var pid: pid_t
+        var localizedName: String?
+        var bundleID: String?
+        var bundleURL: URL?
+    }
 
-        return NSWorkspace.shared.runningApplications.compactMap { app in
-            guard let appBundleID = app.bundleIdentifier?.lowercased() else {
-                // Match by bundle path when the process declares no identifier.
-                guard let url = app.bundleURL,
-                      Self.isInside(url, bundle: identity.bundleURL) else { return nil }
+    /// Returns processes belonging strictly to this app: the app itself, its nested
+    /// helpers/bundle executables, and processes whose bundle ID matches one of the
+    /// app's own strong identifiers (or dotted/dashed child thereof).
+    ///
+    /// Deliberately does **not** match on `reverseDNSPrefix`: that would force-quit
+    /// every `com.apple.*` process when clearing Safari's data, and force-quit
+    /// Google Drive when uninstalling Chrome.
+    public static func runningProcesses(for identity: AppIdentity) -> [RunningProcess] {
+        let candidates = NSWorkspace.shared.runningApplications.map { app in
+            Candidate(
+                pid: app.processIdentifier,
+                localizedName: app.localizedName,
+                bundleID: app.bundleIdentifier,
+                bundleURL: app.bundleURL
+            )
+        }
+        return matchingProcesses(for: identity, among: candidates)
+    }
+
+    static func matchingProcesses(
+        for identity: AppIdentity,
+        among candidates: [Candidate],
+        excludingPID ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> [RunningProcess] {
+        let strongIDs = identity.strongIdentifiers
+            .map { $0.lowercased() }
+            .filter { !$0.isEmpty }
+
+        return candidates.compactMap { candidate in
+            guard candidate.pid != ownPID else { return nil }
+
+            let isSameBundle = candidate.bundleURL.map {
+                Self.isInside($0, bundle: identity.bundleURL)
+            } ?? false
+
+            guard let appBundleID = candidate.bundleID?.lowercased() else {
+                guard isSameBundle else { return nil }
                 return RunningProcess(
-                    pid: app.processIdentifier,
-                    name: app.localizedName ?? url.lastPathComponent,
+                    pid: candidate.pid,
+                    name: candidate.localizedName ?? candidate.bundleURL?.lastPathComponent ?? "Unknown",
                     bundleID: nil
                 )
             }
 
-            let isExact = identity.strongIdentifiers.contains { appBundleID == $0.lowercased() }
-            let isHelper = prefix.map { appBundleID.hasPrefix($0 + ".") } ?? false
-            let isSameBundle = app.bundleURL.map { Self.isInside($0, bundle: identity.bundleURL) } ?? false
+            let isIdentifierMatch = strongIDs.contains {
+                Matcher.matchesIdentifier(stem: appBundleID, identifier: $0)
+            }
 
-            guard isExact || isHelper || isSameBundle else { return nil }
+            guard isIdentifierMatch || isSameBundle else { return nil }
             return RunningProcess(
-                pid: app.processIdentifier,
-                name: app.localizedName ?? appBundleID,
-                bundleID: app.bundleIdentifier
+                pid: candidate.pid,
+                name: candidate.localizedName ?? appBundleID,
+                bundleID: candidate.bundleID
             )
         }
     }

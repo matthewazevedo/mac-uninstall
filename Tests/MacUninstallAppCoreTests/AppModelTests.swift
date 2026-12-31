@@ -257,6 +257,80 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(Int64(1_000).formattedBytes(partial: true).hasPrefix("≥ "))
         XCTAssertEqual(leftover("/x", size: nil).sizeDescription, "—")
     }
+
+    // MARK: - Concurrency & busy guards
+
+    func testSwitchingFromOrphanReviewToAnInstalledAppResetsOrphanTarget() async {
+        let model = AppModel(dependencies: .init(
+            scanApp: { identity, _ in
+                ScanResult(identity: identity, leftovers: [])
+            },
+            measureSizes: { $0 }
+        ))
+        let group = OrphanGroup(
+            identifier: "com.acme.Old",
+            leftovers: [leftover("/Users/x/Library/Caches/com.acme.Old", .possible)]
+        )
+        model.orphanGroups = [group]
+        model.inspect(group)
+        XCTAssertTrue(model.isOrphanTarget)
+
+        model.scan(identity("Birdo", at: "/Applications/Birdo.app", bundleID: "com.birdo.App"))
+        XCTAssertFalse(model.isOrphanTarget)
+
+        // Wait briefly for the async scan task to finish.
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(model.phase, .reviewing)
+        XCTAssertEqual(model.scanResult?.identity.displayName, "Birdo")
+        XCTAssertFalse(model.isOrphanTarget)
+    }
+
+    func testStaleScanResultDoesNotOverwriteNewerScan() async {
+        let firstStarted = AsyncStream<Void>.makeStream()
+        let releaseFirst = AsyncStream<Void>.makeStream()
+
+        let model = AppModel(dependencies: .init(
+            scanApp: { identity, _ in
+                if identity.displayName == "Slow" {
+                    firstStarted.continuation.yield()
+                    for await _ in releaseFirst.stream { break }
+                }
+                return ScanResult(identity: identity, leftovers: [])
+            },
+            measureSizes: { $0 }
+        ))
+
+        model.scan(identity("Slow", at: "/Applications/Slow.app", bundleID: "com.acme.Slow"))
+        for await _ in firstStarted.stream { break }
+
+        model.scan(identity("Fast", at: "/Applications/Fast.app", bundleID: "com.acme.Fast"))
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(model.scanResult?.identity.displayName, "Fast")
+
+        releaseFirst.continuation.yield()
+        releaseFirst.continuation.finish()
+        try? await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(model.scanResult?.identity.displayName, "Fast")
+    }
+
+    func testNavigationAndDropsAreIgnoredWhileBusy() {
+        let model = AppModel(dependencies: .init(
+            scanApp: { identity, _ in ScanResult(identity: identity, leftovers: []) },
+            measureSizes: { $0 }
+        ))
+        model.phase = .removing
+
+        model.scan(identity("Acme", at: "/Applications/Acme.app"))
+        XCTAssertEqual(model.phase, .removing)
+
+        model.findOrphans()
+        XCTAssertEqual(model.phase, .removing)
+
+        model.handleDrop(url: URL(fileURLWithPath: "/Applications/Acme.app"))
+        XCTAssertEqual(model.phase, .removing)
+        XCTAssertNil(model.errorMessage)
+    }
 }
 
 @MainActor
@@ -277,5 +351,40 @@ final class RunningAppGuardTests: XCTestCase {
         XCTAssertFalse(RunningAppGuard.isInside(
             URL(fileURLWithPath: "/Applications/Birdo.app"), bundle: bundle
         ))
+    }
+
+    func testSafariDoesNotMatchOtherAppleApps() {
+        let safari = AppIdentity(
+            bundleURL: URL(fileURLWithPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"),
+            bundleID: "com.apple.Safari",
+            displayName: "Safari"
+        )
+        let candidates: [RunningAppGuard.Candidate] = [
+            .init(pid: 10, localizedName: "Finder", bundleID: "com.apple.finder", bundleURL: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")),
+            .init(pid: 11, localizedName: "Dock", bundleID: "com.apple.dock", bundleURL: URL(fileURLWithPath: "/System/Library/CoreServices/Dock.app")),
+            .init(pid: 12, localizedName: "Terminal", bundleID: "com.apple.Terminal", bundleURL: URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")),
+            .init(pid: 13, localizedName: "Safari", bundleID: "com.apple.Safari", bundleURL: safari.bundleURL),
+            .init(pid: 14, localizedName: "Safari Web Content", bundleID: "com.apple.Safari.WebContent", bundleURL: nil),
+        ]
+
+        let matched = RunningAppGuard.matchingProcesses(for: safari, among: candidates, excludingPID: 999)
+        XCTAssertEqual(Set(matched.map(\.pid)), [13, 14])
+    }
+
+    func testVendorSiblingsAreNotMatchedAndOwnPIDIsExcluded() {
+        let chrome = AppIdentity(
+            bundleURL: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
+            bundleID: "com.google.Chrome",
+            displayName: "Google Chrome"
+        )
+        let candidates: [RunningAppGuard.Candidate] = [
+            .init(pid: 100, localizedName: "Google Chrome", bundleID: "com.google.Chrome", bundleURL: chrome.bundleURL),
+            .init(pid: 101, localizedName: "Chrome Helper", bundleID: "com.google.Chrome.helper", bundleURL: chrome.bundleURL.appending(path: "Contents/Frameworks/Helper.app")),
+            .init(pid: 102, localizedName: "Google Drive", bundleID: "com.google.drivefs", bundleURL: URL(fileURLWithPath: "/Applications/Google Drive.app")),
+            .init(pid: 103, localizedName: "Embedded Unnamed", bundleID: nil, bundleURL: chrome.bundleURL.appending(path: "Contents/MacOS/crashpad")),
+        ]
+
+        let matched = RunningAppGuard.matchingProcesses(for: chrome, among: candidates, excludingPID: 100)
+        XCTAssertEqual(Set(matched.map(\.pid)), [101, 103])
     }
 }

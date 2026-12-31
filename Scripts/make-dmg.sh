@@ -84,7 +84,7 @@ hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG" | sed 's
 # The DMG is signed with the app's identity. Gatekeeper checks the image itself, so
 # an unsigned container around a signed app still warns on first open.
 IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
-    | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/')
+    | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/' || true)
 
 if [ -n "$IDENTITY" ]; then
     echo "==> Signing with: $IDENTITY"

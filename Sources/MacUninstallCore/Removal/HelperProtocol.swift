@@ -14,7 +14,9 @@ public enum HelperConstants {
     ///
     /// 2: quarantine reports where each item landed, restore moves them back, and
     ///    bootout is daemon-only.
-    public static let protocolVersion = 2
+    /// 3: privileged quarantine moves to a root-owned vault with a root-owned
+    ///    manifest; restore requires a matching manifest entry and caller UID check.
+    public static let protocolVersion = 3
 }
 
 /// The complete set of operations the root daemon will perform.

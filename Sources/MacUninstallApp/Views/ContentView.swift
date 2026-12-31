@@ -1,3 +1,4 @@
+import AppKit
 import MacUninstallAppCore
 import MacUninstallCore
 import SwiftUI
@@ -45,10 +46,16 @@ struct ContentView: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
-            handleDrop(providers)
+            guard !model.isBusy else { return false }
+            return handleDrop(providers)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshPermissions()
+            model.refreshHelperStatus()
+            model.refreshUndoAvailability()
         }
         .overlay {
-            if model.isDropTargeted {
+            if model.isDropTargeted && !model.isBusy {
                 DropOverlay()
             }
         }

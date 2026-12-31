@@ -130,9 +130,10 @@ struct SummaryView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("System files are recoverable").font(DS.TypeScale.bannerTitle)
             Text("""
-                Items that needed administrator rights were moved here rather than deleted, \
-                alongside a MANIFEST.txt listing their original paths. Undo puts them back; \
-                delete this folder once you are satisfied nothing broke.
+                Items that needed administrator rights were moved into a protected root-owned \
+                folder alongside a MANIFEST.txt listing their original paths so they cannot \
+                be modified before Undo. Undo puts them back; remove this folder as an \
+                administrator once you are satisfied nothing broke.
                 """)
                 .font(DS.TypeScale.secondary)
                 .foregroundStyle(DS.Palette.textSecondary)

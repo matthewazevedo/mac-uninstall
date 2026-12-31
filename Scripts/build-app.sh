@@ -51,10 +51,10 @@ pick_identity() {
     # Developer ID Application is the only cert type Gatekeeper accepts for direct
     # distribution. Apple Distribution is for the App Store and will not notarise.
     found=$(security find-identity -v -p codesigning 2>/dev/null \
-        | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/')
+        | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/' || true)
     if [ -n "$found" ]; then echo "$found"; return; fi
     found=$(security find-identity -v -p codesigning 2>/dev/null \
-        | grep "Apple Development" | head -1 | sed -E 's/.*"(.*)"/\1/')
+        | grep "Apple Development" | head -1 | sed -E 's/.*"(.*)"/\1/' || true)
     if [ -n "$found" ]; then echo "$found"; return; fi
     echo "-"
 }
@@ -308,9 +308,10 @@ NOTE
         ;;
     ad-hoc)
         cat <<'NOTE'
-Signed ad-hoc. The privileged helper will fall back to an identifier-only client
-check, which is for local development only, and Full Disk Access must be re-granted
-after every rebuild because the signing identity changes.
+Signed ad-hoc. In debug builds the privileged helper uses an identifier-only client
+check for local development; in release builds a missing team identifier fails closed
+and disables the helper (falling back to the password prompt). Full Disk Access must
+be re-granted after every rebuild because the signing identity changes.
 NOTE
         ;;
 esac

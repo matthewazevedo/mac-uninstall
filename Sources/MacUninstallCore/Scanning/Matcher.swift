@@ -65,7 +65,8 @@ public struct Matcher: Sendable {
         // Never attribute Apple's own files to a third-party app, unless the app
         // genuinely is Apple's (its own bundle ID would then share the prefix).
         let ownBundleIsApple = identity.bundleID.map { id in
-            Self.appleReservedPrefixes.contains { id.hasPrefix($0) }
+            let loweredID = id.lowercased()
+            return Self.appleReservedPrefixes.contains { loweredID.hasPrefix($0) }
         } ?? false
         if !ownBundleIsApple,
            Self.appleReservedPrefixes.contains(where: { loweredStem.hasPrefix($0) }) {
@@ -148,10 +149,10 @@ public struct Matcher: Sendable {
     ///
     /// The separator requirement stops `com.acme.App` from claiming
     /// `com.acme.AppStoreThing`, which is a different product.
-    static func matchesIdentifier(stem: String, identifier: String) -> Bool {
+    public static func matchesIdentifier(stem: String, identifier: String) -> Bool {
         if stem == identifier { return true }
-        guard stem.hasPrefix(identifier) else { return false }
-        let next = stem[stem.index(stem.startIndex, offsetBy: identifier.count)]
+        guard stem.hasPrefix(identifier),
+              let next = stem.dropFirst(identifier.count).first else { return false }
         return next == "." || next == "-" || next == "_"
     }
 

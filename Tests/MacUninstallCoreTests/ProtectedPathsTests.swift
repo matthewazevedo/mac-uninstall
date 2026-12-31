@@ -36,9 +36,50 @@ final class ProtectedPathsTests: XCTestCase {
             home + "/Library/Mobile Documents/com~apple~CloudDocs/thing",
             home + "/Library/CloudStorage/Dropbox/file.txt",
             "/System/Library/CoreServices/Finder.app",
+            "/Library/Keychains/System.keychain",
+            "/Library/Security/Trust Settings/Admin.plist",
+            "/Library/Apple/System/Library/CoreServices/XProtect.bundle",
+            "/Library/Updates/001-00001",
+            "/Library/Preferences/SystemConfiguration/preferences.plist",
+            "/Library/Application Support/Apple/ParentalControls",
+            "/Library/Application Support/com.apple.TCC/TCC.db",
         ] {
             XCTAssertFalse(ProtectedPaths.isSafeToRemove(URL(fileURLWithPath: path)), path)
         }
+    }
+
+    func testExplicitHomeAllowsCallerUserPathsEvenWhenRunningAsRoot() {
+        let aliceHome = "/Users/alice"
+        XCTAssertTrue(
+            ProtectedPaths.isSafeToRemove(
+                URL(fileURLWithPath: aliceHome + "/Library/Caches/com.acme.App"),
+                home: aliceHome
+            )
+        )
+        XCTAssertFalse(
+            ProtectedPaths.isSafeToRemove(
+                URL(fileURLWithPath: aliceHome + "/Library/Keychains/login.keychain-db"),
+                home: aliceHome
+            )
+        )
+        XCTAssertFalse(
+            ProtectedPaths.isSafeToRemove(
+                URL(fileURLWithPath: aliceHome + "/Library/Caches/com.acme.App"),
+                home: "/var/root"
+            )
+        )
+    }
+
+    func testRefusesSymlinkToShallowLibraryDirectory() throws {
+        let fm = FileManager.default
+        let supportDir = URL(fileURLWithPath: home + "/Library/Application Support")
+        try XCTSkipUnless(fm.isWritableFile(atPath: supportDir.path), "Application Support not writable")
+
+        let link = supportDir.appending(path: "MacUninstallShallowLink-\(UUID().uuidString)")
+        try fm.createSymbolicLink(at: link, withDestinationURL: URL(fileURLWithPath: "/Library/Keychains"))
+        defer { try? fm.removeItem(at: link) }
+
+        XCTAssertFalse(ProtectedPaths.isSafeToRemove(link))
     }
 
     func testRefusesPathsOutsideAllowedRoots() {

@@ -102,12 +102,9 @@ jobs:
       - name: Build and sign the app
         run: Scripts/build-app.sh release
 
-      - name: Build the disk image
-        # The Finder layout step is skipped automatically here: a runner has no Finder
-        # session to script, and an unarranged image installs just the same.
-        run: Scripts/make-dmg.sh
-
-      - name: Notarise and staple
+      # Scripts/notarize.sh builds the DMG via Scripts/make-dmg.sh so the image
+      # submitted to Apple is byte-for-byte the one that ships.
+      - name: Build DMG, notarise, and staple
         env:
           NOTARY_APPLE_ID: ${{ secrets.APPLE_ID }}
           NOTARY_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}

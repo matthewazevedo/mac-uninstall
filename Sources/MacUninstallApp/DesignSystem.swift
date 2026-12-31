@@ -231,41 +231,6 @@ struct QuietButtonStyle: ButtonStyle {
     }
 }
 
-/// Structure is drawn with hairlines, not shadows.
-struct Hairline: View {
-    var inset: CGFloat = 0
-
-    var body: some View {
-        Rectangle()
-            .fill(DS.Palette.hairline)
-            .frame(height: 1)
-            .padding(.leading, inset)
-    }
-}
-
-/// The checkbox is drawn rather than using the system control, so its 14pt size and
-/// radius match the row metrics in the spec.
-struct DSCheckbox: View {
-    let isOn: Bool
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 3)
-            .fill(isOn ? DS.Palette.accent : DS.Palette.controlFill)
-            .overlay(
-                RoundedRectangle(cornerRadius: 3)
-                    .stroke(isOn ? DS.Palette.accentBorder : DS.Palette.checkboxBorder)
-            )
-            .overlay {
-                if isOn {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(DS.Palette.onAccent)
-                }
-            }
-            .frame(width: DS.Metric.checkbox, height: DS.Metric.checkbox)
-    }
-}
-
 /// Tinted notice with a dot, not an icon. Used for permission and completeness
 /// warnings, where the tint carries the meaning.
 struct NoticeBanner<Actions: View>: View {

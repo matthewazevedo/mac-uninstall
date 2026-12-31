@@ -170,8 +170,9 @@ four places:
    every app with a Dock tile; being mentioned in a shared system registry is normal and
    proves nothing.
 4. **Nothing is ever hard-deleted.** User files go to the Trash, so Finder's *Put Back*
-   works. Root-owned files are moved to a timestamped quarantine folder with a
-   `MANIFEST.txt` of their original paths.
+   works. Root-owned files are moved to a timestamped, root-owned quarantine folder under
+   `/Library/Application Support/MacUninstall/Quarantine/<uid>/` with a `MANIFEST.txt`
+   of their original paths and a root-owned `.manifest.jsonl` ledger checked by Undo.
 
 Every path is re-validated against `ProtectedPaths` immediately before removal,
 independently of how it entered the plan. The filesystem root, system directories,
@@ -203,12 +204,13 @@ Sources/MacUninstallCore/     Pure Foundation; safe to link into a root process
   Removal/      Remover, PrivilegedExecutor, HelperClient, HelperValidation,
                 RemovalReceipt
   Support/      ProtectedPaths, PermissionChecker
-Sources/MacUninstallHelper/   The root daemon: XPC listener and privileged operations
-Sources/MacUninstallAppCore/  AppModel and RunningAppGuard — the app's own logic, in a
-                              library because a SwiftPM executable cannot be tested
-Sources/MacUninstallApp/      SwiftUI views and the app entry point
+Sources/MacUninstallHelperCore/ Testable helper daemon service and code-signing pin
+Sources/MacUninstallHelper/     The root daemon entrypoint: XPC listener
+Sources/MacUninstallAppCore/    AppModel and RunningAppGuard — the app's own logic, in a
+                                library because a SwiftPM executable cannot be tested
+Sources/MacUninstallApp/        SwiftUI views and the app entry point
   Updater.swift   Sparkle; linked by the app alone, never by the root daemon
-Tests/                        119 tests, incl. read-only smoke tests against this Mac
+Tests/                          Unit and read-only smoke tests across Core, AppCore, and HelperCore
 ```
 
 Every branch and pull request builds all three products and runs the tests on a macOS
@@ -239,8 +241,10 @@ The daemon trusts nothing the client sends:
   tree builds correctly for Developer ID and for local ad-hoc use without a build-time
   substitution that could silently produce a helper accepting anyone.
 - Every path is re-validated against `ProtectedPaths` on the root side.
-- The destination must be inside the user's quarantine area, or "move a file as root"
-  becomes "write anywhere as root".
+- The destination must be inside the caller's root-owned quarantine vault
+  (`/Library/Application Support/MacUninstall/Quarantine/<uid>/<session>`), with no
+  symlink components along the path — and `restore` refuses any pair not recorded in
+  the helper's own root-owned `.manifest.jsonl` ledger.
 - Launchd labels are restricted to a strict character set, because the label is
   concatenated into a domain target.
 
